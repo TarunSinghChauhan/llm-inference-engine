@@ -60,6 +60,22 @@ PROMPTS = {
 }
 
 
+def summarize_runs(latencies_ms: list, completion_tokens: list) -> dict:
+    """Median latency and median tokens/sec over the repeated runs of one prompt.
+
+    Tokens/sec used to be the LAST run's token count divided by the MEDIAN latency. Sampling
+    (temperature 0.3) makes the number of generated tokens differ between runs, so a short
+    last run understated the speed (and a long one overstated it) for that prompt.
+    """
+    p50 = statistics.median(latencies_ms)
+    per_run = [t / (l / 1000) for t, l in zip(completion_tokens, latencies_ms) if l > 0]
+    return {
+        "p50_ms": round(p50, 1),
+        "tokens": round(statistics.median(completion_tokens)),
+        "tokens_per_sec": round(statistics.median(per_run), 2) if per_run else None,
+    }
+
+
 def run_variant(use_pld: bool) -> dict:
     kwargs = dict(
         model_path=str(MODEL_PATH),
@@ -76,20 +92,15 @@ def run_variant(use_pld: bool) -> dict:
 
     results = {}
     for label, prompt in PROMPTS.items():
-        latencies = []
+        latencies, completion_tokens = [], []
         for _ in range(3):  # 3 runs per prompt to smooth noise
             start = time.time()
             out = llm(prompt, max_tokens=MAX_TOKENS, temperature=0.3)
             latencies.append((time.time() - start) * 1000)
-        tokens = out["usage"]["completion_tokens"]
-        p50 = statistics.median(latencies)
-        results[label] = {
-            "p50_ms": round(p50, 1),
-            "tokens": tokens,
-            "tokens_per_sec": round(tokens / (p50 / 1000), 2) if p50 > 0 else 0,
-        }
+            completion_tokens.append(out["usage"]["completion_tokens"])
+        results[label] = summarize_runs(latencies, completion_tokens)
         print(f"  [{'PLD' if use_pld else 'baseline'}] {label}: "
-              f"p50={p50/1000:.1f}s, {results[label]['tokens_per_sec']} tok/s")
+              f"p50={results[label]['p50_ms']/1000:.1f}s, {results[label]['tokens_per_sec']} tok/s")
 
     del llm
     return results
@@ -108,8 +119,10 @@ if __name__ == "__main__":
     for label in PROMPTS:
         b = baseline[label]["tokens_per_sec"]
         p = pld[label]["tokens_per_sec"]
-        speedup = (p / b) if b > 0 else 0
-        print(f"{label:24s}  baseline={b:>6.2f}  PLD={p:>6.2f}  speedup={speedup:.2f}x")
+        if not b or not p:
+            print(f"{label:24s}  no usable tokens/sec (baseline={b}, PLD={p})")
+            continue
+        print(f"{label:24s}  baseline={b:>6.2f}  PLD={p:>6.2f}  speedup={p / b:.2f}x")
 
     out_dir = Path(__file__).parent / "results"
     out_dir.mkdir(exist_ok=True)
