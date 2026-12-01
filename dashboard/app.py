@@ -9,10 +9,14 @@ Usage:
 """
 
 import json
+import sys
 from pathlib import Path
 
 import streamlit as st
 import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).parent))
+from insights import batching_note, fastest_variant_note, pld_note, pld_rows
 
 RESULTS_DIR = Path(__file__).parent.parent / "benchmarks" / "results"
 
@@ -80,12 +84,7 @@ if c1_result and len(c5_files) >= 2:
         st.bar_chart(df.set_index("Config")["Throughput (req/s)"])
 
     st.dataframe(df, use_container_width=True, hide_index=True)
-    st.info(
-        "Batching scheduler reduced p50 latency **27%** and improved throughput "
-        "**19%** vs. a naive lock under concurrent load (5 concurrent requests). "
-        "Note: p99 tail latency got slightly worse under batching — see README "
-        "for the full tradeoff discussion."
-    )
+    st.info(batching_note(lock_result["report"], batch_result["report"]))
 else:
     st.warning("Run `run_load_test.py` at concurrency=1 and concurrency=5 (twice — "
                "once with the lock, once with the batcher) to populate this section.")
@@ -121,13 +120,7 @@ if quant_result:
         use_container_width=True, hide_index=True,
     )
 
-    fastest = df.loc[df["p50 latency (s)"].idxmin(), "Variant"]
-    st.info(
-        f"**{fastest}** was the fastest variant on this hardware — not the "
-        f"smallest one. More aggressive quantization increases per-token CPU "
-        f"dequantization overhead, which can outweigh the smaller memory "
-        f"footprint on CPU-bound inference."
-    )
+    st.info(fastest_variant_note(quant_result))
 else:
     st.warning("Run `quantization_compare.py` to populate this section.")
 
@@ -143,29 +136,14 @@ if spec_result:
     baseline = spec_result["baseline"]
     pld = spec_result["pld"]
 
-    rows = []
-    for label in baseline:
-        rows.append({
-            "Prompt type": label.replace("_", " ").title(),
-            "Baseline (tok/s)": baseline[label]["tokens_per_sec"],
-            "PLD (tok/s)": pld[label]["tokens_per_sec"],
-            "Speedup": round(pld[label]["tokens_per_sec"] / baseline[label]["tokens_per_sec"], 2),
-        })
+    rows = pld_rows(baseline, pld)  # Speedup is None where the baseline has no usable tokens/sec
     df = pd.DataFrame(rows)
 
     st.bar_chart(df.set_index("Prompt type")[["Baseline (tok/s)", "PLD (tok/s)"]])
     st.dataframe(df, use_container_width=True, hide_index=True)
 
-    st.warning(
-        "**Honest negative result:** PLD was slower than baseline across every "
-        "prompt type tested on this CPU setup. The n-gram search and "
-        "verification overhead outweighed any savings from speculative "
-        "proposal, even on repetitive/structured prompts (PLD's best-case "
-        "scenario). This demonstrates the technique working correctly while "
-        "showing its benefit is hardware- and workload-dependent, not "
-        "universal — it's known to help more on GPU where per-token compute "
-        "is cheap."
-    )
+    level, text = pld_note(rows)
+    (st.warning if level in ("negative", "none") else st.info)(text)
 else:
     st.warning("Run `speculative_compare.py` to populate this section.")
 
