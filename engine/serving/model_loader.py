@@ -63,6 +63,10 @@ class InferenceEngine:
             raise RuntimeError("Engine not loaded — call .load() first.")
         return self._llm
 
+    def count_tokens(self, text: str) -> int:
+        """Number of tokens llama.cpp will see for this prompt (including the BOS token)."""
+        return len(self.llm.tokenize(text.encode("utf-8"), add_bos=True))
+
     def generate(self, prompts: list[str], max_tokens: int = 256, temperature: float = 0.7):
         """llama-cpp-python's core API is single-prompt. We loop here for
         now — this is exactly the naive baseline your Day 4-6 batching
