@@ -5,8 +5,11 @@ and /metrics. No external API calls — everything runs on local weights.
 """
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager, suppress
-from fastapi import FastAPI
+from typing import Annotated
+
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from engine.serving.model_loader import engine
@@ -16,6 +19,12 @@ from api.queue import queue
 # Micro-batching scheduler — see engine/serving/batcher.py module docstring
 # for exactly what this does and does not give us on this CPU backend.
 batcher = RequestBatcher(engine, max_batch_size=8, max_wait_ms=50)
+
+logger = logging.getLogger(__name__)
+
+# Only bounds the cost of tokenizing a request. The real limit is the context window, checked in
+# tokens below; a prompt that fits n_ctx is a few characters per token, so this is far above it.
+MAX_PROMPT_CHARS = max(65_536, engine.config.n_ctx * 16)
 
 
 @asynccontextmanager
@@ -33,7 +42,7 @@ app = FastAPI(title="Local Inference Engine", lifespan=lifespan)
 
 
 class GenerateRequest(BaseModel):
-    prompts: list[str] = Field(
+    prompts: list[Annotated[str, Field(max_length=MAX_PROMPT_CHARS)]] = Field(
         ..., min_length=1, max_length=32,
         description="One or more prompts — batched automatically",
     )
@@ -47,8 +56,32 @@ class GenerateResponse(BaseModel):
     queue_depth_at_request: int
 
 
+async def _prompts_over_context(prompts: list[str]) -> dict[int, int]:
+    """{index: token count} for prompts that alone fill the context window.
+
+    llama.cpp raises "Requested tokens exceed context window" for those, which used to reach the
+    client as a bare 500 after the request had already taken a queue slot. If the tokenizer is not
+    usable the check is skipped and generation reports its own error as before.
+    """
+    n_ctx = engine.config.n_ctx
+    try:
+        counts = await asyncio.to_thread(lambda: [engine.count_tokens(p) for p in prompts])
+    except Exception as exc:
+        logger.warning("prompt length check skipped: %s: %s", type(exc).__name__, exc)
+        return {}
+    return {i: n for i, n in enumerate(counts) if n >= n_ctx}
+
+
 @app.post("/generate", response_model=GenerateResponse)
 async def generate(req: GenerateRequest):
+    too_long = await _prompts_over_context(req.prompts)
+    if too_long:
+        detail = ", ".join(f"prompt {i} has {n} tokens" for i, n in too_long.items())
+        raise HTTPException(
+            status_code=422,
+            detail=f"{detail}; the context window is {engine.config.n_ctx} tokens, so a prompt must be shorter",
+        )
+
     queue_depth = await queue.current_depth()
     req_id = await queue.track_start()
 
