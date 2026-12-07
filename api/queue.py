@@ -31,9 +31,18 @@ class RequestQueue:
         used to compute wait/serve time later."""
         req_id = str(uuid.uuid4())
         await self._client.incr(QUEUE_KEY)
-        await self._client.hset(f"inference:req:{req_id}", mapping={
-            "start_ts": time.time(),
-        })
+        try:
+            await self._client.hset(f"inference:req:{req_id}", mapping={
+                "start_ts": time.time(),
+            })
+        except Exception:
+            # The caller treats a failed start as "not tracked" and will never call track_end or
+            # track_abort, so give the slot back here or the depth counter leaks one.
+            try:
+                await self._client.decr(QUEUE_KEY)
+            except Exception:
+                pass
+            raise
         return req_id
 
     async def track_end(self, req_id: str) -> float:
