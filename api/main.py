@@ -6,6 +6,7 @@ and /metrics. No external API calls — everything runs on local weights.
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager, suppress
 from typing import Annotated
 
@@ -53,7 +54,8 @@ class GenerateRequest(BaseModel):
 class GenerateResponse(BaseModel):
     completions: list[str]
     latency_ms: float
-    queue_depth_at_request: int
+    # None when the Redis queue tracker could not be reached for this request.
+    queue_depth_at_request: int | None
 
 
 async def _prompts_over_context(prompts: list[str]) -> dict[int, int]:
@@ -72,6 +74,19 @@ async def _prompts_over_context(prompts: list[str]) -> dict[int, int]:
     return {i: n for i, n in enumerate(counts) if n >= n_ctx}
 
 
+async def _telemetry(call, what: str):
+    """Await a queue-tracking call; None (and a warning) if Redis is unavailable.
+
+    The queue only feeds the dashboard. A Redis error used to fail /generate with a 500 even
+    when the model had already produced the completions (track_end runs after generation).
+    """
+    try:
+        return await call
+    except Exception as exc:
+        logger.warning("queue tracking unavailable (%s): %s: %s", what, type(exc).__name__, exc)
+        return None
+
+
 @app.post("/generate", response_model=GenerateResponse)
 async def generate(req: GenerateRequest):
     too_long = await _prompts_over_context(req.prompts)
@@ -82,8 +97,9 @@ async def generate(req: GenerateRequest):
             detail=f"{detail}; the context window is {engine.config.n_ctx} tokens, so a prompt must be shorter",
         )
 
-    queue_depth = await queue.current_depth()
-    req_id = await queue.track_start()
+    queue_depth = await _telemetry(queue.current_depth(), "depth")
+    req_id = await _telemetry(queue.track_start(), "start")
+    started = time.perf_counter()
 
     # Each prompt is submitted independently to the batcher — if other
     # requests are in flight at the same moment, they'll be grouped into
@@ -96,12 +112,17 @@ async def generate(req: GenerateRequest):
     except BaseException:
         # Generation failed or the client went away (cancellation): give the slot back,
         # otherwise the queue-depth counter leaks one per failed request.
-        with suppress(Exception):
-            await queue.track_abort(req_id)
+        if req_id is not None:
+            with suppress(Exception):
+                await queue.track_abort(req_id)
         raise
     completions = list(completions)
 
-    latency_ms = await queue.track_end(req_id)
+    # Prefer the tracker's figure; if it is unavailable, report the time measured here rather
+    # than failing a request that has already been served.
+    latency_ms = await _telemetry(queue.track_end(req_id), "end") if req_id is not None else None
+    if latency_ms is None:
+        latency_ms = (time.perf_counter() - started) * 1000
 
     return GenerateResponse(
         completions=completions,
