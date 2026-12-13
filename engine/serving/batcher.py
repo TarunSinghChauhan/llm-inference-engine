@@ -121,7 +121,7 @@ class RequestBatcher:
             # of each per call, so dispatch one call per distinct (max_tokens, temperature)
             # group instead of applying the first request's settings to everyone.
             groups: dict[tuple, list[BatchRequest]] = {}
-            for req in batch:
+            for req in self._live(batch):
                 groups.setdefault((req.max_tokens, req.temperature), []).append(req)
 
             # Each group is one call off the event loop. Internally this still loops
@@ -129,6 +129,9 @@ class RequestBatcher:
             # are scheduled together, cutting per-request overhead.
             try:
                 for (max_tokens, temperature), group in groups.items():
+                    group = self._live(group)  # one may have been cancelled during an earlier group
+                    if not group:
+                        continue
                     prompts = [r.prompt for r in group]
                     try:
                         results = await self._generate(loop, prompts, max_tokens, temperature)
@@ -172,6 +175,13 @@ class RequestBatcher:
                 self._fail([req], e)
             else:
                 req.future.set_result(results[0])
+
+    @staticmethod
+    def _live(requests: list[BatchRequest]) -> list[BatchRequest]:
+        """Requests whose future is still open. A cancelled one (client disconnected, or a
+        sibling prompt of the same /generate call failed) has nobody waiting, and on this
+        sequential CPU backend generating it only delays the requests that are still wanted."""
+        return [r for r in requests if not r.future.done()]
 
     @staticmethod
     def _fail(requests: list[BatchRequest], error: BaseException) -> None:

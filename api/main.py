@@ -104,12 +104,19 @@ async def generate(req: GenerateRequest):
     # Each prompt is submitted independently to the batcher — if other
     # requests are in flight at the same moment, they'll be grouped into
     # the same dispatch window (see batcher.py).
+    submissions = [
+        asyncio.ensure_future(batcher.submit(p, max_tokens=req.max_tokens, temperature=req.temperature))
+        for p in req.prompts
+    ]
     try:
-        completions = await asyncio.gather(*[
-            batcher.submit(p, max_tokens=req.max_tokens, temperature=req.temperature)
-            for p in req.prompts
-        ])
+        completions = await asyncio.gather(*submissions)
     except BaseException:
+        # gather() re-raises the first failure but leaves the other prompts running; their
+        # results go nowhere, so cancel them (the batcher then skips any not yet started).
+        for task in submissions:
+            task.cancel()
+        with suppress(BaseException):
+            await asyncio.gather(*submissions, return_exceptions=True)
         # Generation failed or the client went away (cancellation): give the slot back,
         # otherwise the queue-depth counter leaks one per failed request.
         if req_id is not None:
