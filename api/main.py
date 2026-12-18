@@ -6,6 +6,7 @@ and /metrics. No external API calls — everything runs on local weights.
 
 import asyncio
 import logging
+import os
 import time
 from contextlib import asynccontextmanager, suppress
 from typing import Annotated
@@ -27,6 +28,25 @@ logger = logging.getLogger(__name__)
 # tokens below; a prompt that fits n_ctx is a few characters per token, so this is far above it.
 MAX_PROMPT_CHARS = max(65_536, engine.config.n_ctx * 16)
 
+MAX_PROMPTS_PER_REQUEST = 32
+DEFAULT_MAX_PROMPTS_IN_FLIGHT = 128
+
+# Prompts accepted by /generate that have not finished yet (queued or being generated). The model
+# runs one prompt at a time, so nothing bounded how long a burst of requests could queue behind it:
+# every client waited until its own timeout and the batcher's queue and futures grew without limit.
+# Only touched from the event loop with no await between the check and the update.
+_prompts_in_flight = 0
+
+
+def _max_prompts_in_flight() -> int:
+    """MAX_PROMPTS_IN_FLIGHT (default 128). Never below one full request, or a request with the
+    maximum number of prompts could never be accepted."""
+    try:
+        value = int(os.getenv("MAX_PROMPTS_IN_FLIGHT", DEFAULT_MAX_PROMPTS_IN_FLIGHT))
+    except ValueError:
+        value = DEFAULT_MAX_PROMPTS_IN_FLIGHT
+    return max(MAX_PROMPTS_PER_REQUEST, value)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -44,7 +64,7 @@ app = FastAPI(title="Local Inference Engine", lifespan=lifespan)
 
 class GenerateRequest(BaseModel):
     prompts: list[Annotated[str, Field(max_length=MAX_PROMPT_CHARS)]] = Field(
-        ..., min_length=1, max_length=32,
+        ..., min_length=1, max_length=MAX_PROMPTS_PER_REQUEST,
         description="One or more prompts — batched automatically",
     )
     max_tokens: int = Field(256, ge=1, le=4096)
@@ -97,6 +117,27 @@ async def generate(req: GenerateRequest):
             detail=f"{detail}; the context window is {engine.config.n_ctx} tokens, so a prompt must be shorter",
         )
 
+    # Refuse early, before taking a queue slot, when the server already has as much work as the
+    # limit allows: a quick 503 lets the client back off instead of waiting out a long queue.
+    global _prompts_in_flight
+    n_prompts = len(req.prompts)
+    limit = _max_prompts_in_flight()
+    if _prompts_in_flight + n_prompts > limit:
+        raise HTTPException(
+            status_code=503,
+            detail=(f"Server is busy: {_prompts_in_flight} prompts are already queued or running "
+                    f"(limit {limit}); retry shortly"),
+            headers={"Retry-After": "5"},
+        )
+    _prompts_in_flight += n_prompts
+    try:
+        return await _serve(req)
+    finally:
+        # Also runs when generation fails or the client disconnects (cancellation).
+        _prompts_in_flight -= n_prompts
+
+
+async def _serve(req: GenerateRequest) -> GenerateResponse:
     queue_depth = await _telemetry(queue.current_depth(), "depth")
     req_id = await _telemetry(queue.track_start(), "start")
     started = time.perf_counter()
