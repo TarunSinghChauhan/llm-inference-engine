@@ -5,6 +5,7 @@ under load — this is what feeds the p50/p99 dashboard later.
 """
 
 import os
+import math
 import time
 import json
 import uuid
@@ -45,12 +46,23 @@ class RequestQueue:
             raise
         return req_id
 
-    async def track_end(self, req_id: str) -> float:
+    async def track_end(self, req_id: str) -> float | None:
         """Call when generation completes. Returns total latency in ms
-        and logs it to a rolling list Redis stores for the dashboard."""
+        and logs it to a rolling list Redis stores for the dashboard.
+
+        Returns None, and records nothing, when the start time is gone (Redis was flushed,
+        restarted or evicted the key while the request ran). The latency is then unknown. It
+        used to fall back to "now", which stored a latency of about 0 ms as a real sample and
+        returned it to the client for a request that may have taken many seconds; the caller
+        uses its own timing when it gets None.
+        """
         await self._client.decr(QUEUE_KEY)
         data = await self._client.hgetall(f"inference:req:{req_id}")
-        start_ts = float(data.get("start_ts", time.time()))
+        try:
+            start_ts = float(data["start_ts"])
+        except (KeyError, TypeError, ValueError):
+            await self._client.delete(f"inference:req:{req_id}")
+            return None
         latency_ms = (time.time() - start_ts) * 1000
 
         await self._client.lpush("inference:latencies", json.dumps({
@@ -73,11 +85,26 @@ class RequestQueue:
 
     async def current_depth(self) -> int:
         depth = await self._client.get(QUEUE_KEY)
-        return int(depth) if depth else 0
+        try:
+            # Never negative: a flushed or restarted Redis loses the increments of requests that
+            # are still running, and their decrements then take the counter below zero.
+            return max(0, int(depth)) if depth else 0
+        except (TypeError, ValueError):
+            return 0
 
     async def recent_latencies(self, n: int = 500) -> list[float]:
         raw = await self._client.lrange("inference:latencies", 0, n - 1)
-        return [json.loads(r)["latency_ms"] for r in raw]
+        latencies = []
+        for entry in raw:
+            # One damaged entry (truncated, from another version, NaN) used to make /metrics fail
+            # with a 500 for as long as it stayed among the newest samples.
+            try:
+                value = float(json.loads(entry)["latency_ms"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if math.isfinite(value) and value >= 0:
+                latencies.append(value)
+        return latencies
 
 
 queue = RequestQueue()

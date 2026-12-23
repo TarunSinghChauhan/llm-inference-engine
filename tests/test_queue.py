@@ -32,12 +32,12 @@ async def test_track_end_computes_latency_and_cleans_up():
 
 
 @pytest.mark.asyncio
-async def test_track_end_falls_back_to_now_when_start_ts_missing():
+async def test_track_end_reports_unknown_latency_when_start_ts_missing():
     q = RequestQueue()
     q._client = AsyncMock()
     q._client.hgetall.return_value = {}
     latency = await q.track_end("missing-id")
-    assert latency < 50
+    assert latency is None
 
 
 @pytest.mark.asyncio
