@@ -36,6 +36,24 @@ class EngineConfig:
         return os.path.basename(self.model_path.replace("\\", "/"))
 
 
+class Completion(str):
+    """Generated text that also records why generation stopped.
+
+    It is a str, so everything that handles completions as text (the batcher, comparisons,
+    JSON) is unchanged. finish_reason is llama.cpp's: "stop" when the model finished (end of
+    text or a stop sequence) and "length" when it was cut off, either by max_tokens or because
+    the prompt plus the completion filled the context window (llama.cpp quietly shortens
+    max_tokens to what fits). None when the backend did not say.
+    """
+
+    finish_reason: str | None
+
+    def __new__(cls, text: str, finish_reason: str | None = None):
+        obj = super().__new__(cls, text)
+        obj.finish_reason = finish_reason
+        return obj
+
+
 class InferenceEngine:
     """Thin wrapper around llama-cpp-python's Llama object so the rest of
     the codebase doesn't depend on llama.cpp's API directly — makes it
@@ -79,7 +97,8 @@ class InferenceEngine:
                 max_tokens=max_tokens,
                 temperature=temperature,
             )
-            outputs.append(result["choices"][0]["text"])
+            choice = result["choices"][0]
+            outputs.append(Completion(choice["text"], choice.get("finish_reason")))
         return outputs
 
 
