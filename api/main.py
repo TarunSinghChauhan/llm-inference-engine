@@ -76,6 +76,10 @@ class GenerateResponse(BaseModel):
     latency_ms: float
     # None when the Redis queue tracker could not be reached for this request.
     queue_depth_at_request: int | None
+    # One entry per completion: "stop" when the model finished on its own, "length" when the text
+    # was cut off (max_tokens reached, or the context window filled up first), None if unknown.
+    # Without it a truncated answer looked exactly like a complete one.
+    finish_reasons: list[str | None]
 
 
 async def _prompts_over_context(prompts: list[str]) -> dict[int, int]:
@@ -174,6 +178,7 @@ async def _serve(req: GenerateRequest) -> GenerateResponse:
 
     return GenerateResponse(
         completions=completions,
+        finish_reasons=[getattr(c, "finish_reason", None) for c in completions],
         latency_ms=latency_ms,
         queue_depth_at_request=queue_depth,
     )
