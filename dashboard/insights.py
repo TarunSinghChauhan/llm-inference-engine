@@ -26,6 +26,30 @@ def _describe(label, change, lower_is_better):
     return f"{label} {change:+.0f}% ({'better' if better else 'worse'})"
 
 
+def latest_usable(files):
+    """Parsed JSON of the newest file that holds data, or None.
+
+    `files` are paths, any order. Newest is by modification time. A file that cannot be parsed,
+    or that holds nothing ([] / {} / null), is skipped so the next newest one is used.
+    """
+    import json
+
+    def mtime(p):
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0
+
+    for path in sorted(files, key=mtime, reverse=True):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if data:
+            return data
+    return None
+
+
 def batching_note(lock_report: dict, batch_report: dict) -> str:
     """How the batching scheduler compares with the naive lock, from the two saved reports."""
     parts = []

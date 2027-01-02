@@ -20,6 +20,7 @@ Usage:
 """
 
 import json
+import sys
 import time
 import statistics
 from pathlib import Path
@@ -45,6 +46,20 @@ PROMPTS = [
 N_GPU_LAYERS = 0  # set to your working value if you have GPU offload working
 N_CTX = 4096
 MAX_TOKENS = 128
+
+
+def save_results(results: list, out_dir: Path):
+    """Write results to out_dir and return the file, or None when there is nothing to save.
+
+    An empty list used to be written as quant_compare_<ts>.json anyway. The dashboard reads the
+    newest file, so that empty file hid the real results from the earlier run.
+    """
+    if not results:
+        return None
+    out_dir.mkdir(exist_ok=True)
+    out_file = out_dir / f"quant_compare_{int(time.time())}.json"
+    out_file.write_text(json.dumps(results, indent=2))
+    return out_file
 
 
 def benchmark_variant(name: str, filename: str) -> dict:
@@ -111,8 +126,10 @@ if __name__ == "__main__":
               f"p50={r['p50_latency_ms']/1000:>5.1f}s  "
               f"tok/s={r['tokens_per_sec']:>5.2f}")
 
-    out_dir = Path(__file__).parent / "results"
-    out_dir.mkdir(exist_ok=True)
-    out_file = out_dir / f"quant_compare_{int(time.time())}.json"
-    out_file.write_text(json.dumps(results, indent=2))
+    out_file = save_results(results, Path(__file__).parent / "results")
+    if out_file is None:
+        print(f"\nNo variant was benchmarked: no model files found in {MODELS_DIR}.")
+        print("Run scripts/download_model.py and scripts/download_quant_variants.py first. "
+              "Nothing was saved.")
+        sys.exit(1)
     print(f"\nFull results (including raw outputs for quality comparison) saved to:\n{out_file}")

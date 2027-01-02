@@ -16,7 +16,7 @@ import streamlit as st
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
-from insights import batching_note, fastest_variant_note, pld_note, pld_rows
+from insights import batching_note, fastest_variant_note, latest_usable, pld_note, pld_rows
 
 RESULTS_DIR = Path(__file__).parent.parent / "benchmarks" / "results"
 
@@ -30,10 +30,7 @@ st.caption(
 
 
 def load_latest(pattern: str):
-    files = sorted(RESULTS_DIR.glob(pattern), key=lambda p: p.stat().st_mtime)
-    if not files:
-        return None
-    return json.loads(files[-1].read_text())
+    return latest_usable(list(RESULTS_DIR.glob(pattern)))
 
 
 # ---------------------------------------------------------------------------
